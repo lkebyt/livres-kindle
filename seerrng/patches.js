@@ -62,6 +62,43 @@ patch('/app/dist/lib/downloadRecovery.js',
   `                search: (externalId) => server.preventSearch ? Promise.resolve() : readarr.searchBook(externalId), // patch livres-kindle`,
   'pas de recherche de récupération si preventSearch');
 
+// 6. Les destinations « anglais » et « français » partagent le même ChaptarrNG : la synchro marquait le fichier
+//    disponible pour la destination qui synchronise (anglais), ce qui grisait la demande en anglais d'un livre reçu
+//    en français. Un fichier compte désormais pour la ou les destinations où le livre a été demandé.
+const bs = '/app/dist/lib/scanners/baseScanner.js';
+patch(bs,
+  `                    changedExisting =
+                        (0, bookAvailability_1.recordBookFileAvailability)(existing, bookServiceType, serviceId, hasFile) || changedExisting;`,
+  `                    changedExisting =
+                        (await livresKindleRecord(manager, existing, bookServiceType, serviceId, hasFile, externalServiceId)) || changedExisting; // patch livres-kindle`,
+  'disponibilité par destination demandée');
+patch(bs, `exports.default = BaseScanner;`,
+  `exports.default = BaseScanner;
+// patch livres-kindle (voir seerrng/patches.js, correctif 6)
+async function livresKindleRecord(manager, media, format, serviceId, hasFile, externalServiceId) {
+    const record = (sid, has) => (0, bookAvailability_1.recordBookFileAvailability)(media, format, sid, has);
+    const servers = (0, settings_1.getSettings)().readarr;
+    const self = servers.find((s) => s.id === serviceId);
+    if (format !== 'ebook' || !self)
+        return record(serviceId, hasFile);
+    // une fiche ChaptarrNG en double sans fichier (même ISBN) ne parle pas pour la fiche liée au livre
+    if (!hasFile && externalServiceId != null && media.externalServiceId != null &&
+        Number(media.externalServiceId) !== Number(externalServiceId))
+        return false;
+    const shared = new Set(servers.filter((s) => s.hostname === self.hostname && s.port === self.port &&
+        (s.serviceType ?? 'ebook') === 'ebook').map((s) => s.id));
+    const requests = await manager.getRepository(MediaRequest_1.MediaRequest).find({ where: { media: { id: media.id } } });
+    const asked = new Set(requests.filter((r) => r.status !== media_1.MediaRequestStatus.DECLINED && shared.has(r.serverId))
+        .map((r) => r.serverId));
+    if (!asked.size)
+        return record(serviceId, hasFile);  // livre ajouté hors SeerrNG
+    let changed = false;
+    for (const sid of shared)
+        changed = record(sid, hasFile && asked.has(sid)) || changed;
+    return changed;
+}`,
+  'fonction livresKindleRecord');
+
 // 5. Langue des livres du profil = Français -> destination « Livres en français » (vue Jellyfin sans choix de destination).
 patch('/app/dist/entity/MediaRequest.js',
   `    static request(requestBody, user, options = {}) {
