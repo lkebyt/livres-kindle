@@ -126,17 +126,28 @@ def second_language(requests, file_added, fr_sid):
     return [(r, lang(r)) for r in reqs if when(r["createdAt"]) > when(file_added) and lang(r) != lang(before[-1])]
 
 
-def pick_other(releases):
-    """Meilleure release de la recherche ChaptarrNG refusée seulement parce que le livre a déjà un fichier.
-    Les autres refus de ChaptarrNG (plusieurs livres, autre tome, format, résumé, audio) restent exclus."""
-    reason = lambda x: x.get("reason", "") if isinstance(x, dict) else str(x)
+def rank_other(releases, title="", author="", others=()):
+    """Releases de la recherche ChaptarrNG utilisables pour une 2e langue, la plus partagée d'abord : refusées
+    seulement parce que le livre a déjà un fichier, ou parce que ChaptarrNG les rattache à un autre tome alors que
+    le nom contient le titre et l'auteur (« Morning Star (Red Rising #3) » lu comme Red Rising). Les autres refus
+    (plusieurs livres, format, résumé, audio) restent exclus."""
+    reason = lambda x: (x.get("reason", "") if isinstance(x, dict) else str(x)).lower()
+    want, surname = flat(title), flat((author or "").split()[-1] if author else "")
+    def named(r):  # titre + auteur, sans autre tome après le titre (série entre parenthèses ignorée)
+        bare = re.sub(r"[(\[][^)\]]*[)\]]", " ", r.get("title") or "")
+        return bool(want) and want in flat(bare) and surname in flat(bare) and not other_book_after(bare, want, others)
     ok = [r for r in releases
-          if all("existing file" in reason(x).lower() for x in r.get("rejections") or [])
+          if all("existing file" in reason(x) or ("different book" in reason(x) and named(r))
+                 for x in r.get("rejections") or [])
           and ((r.get("quality") or {}).get("quality") or {}).get("name") == "EPUB"
           and not FRENCH.search(r.get("title") or "")
           and r.get("protocol") == "torrent" and 0 < (r.get("size") or 0) <= MAX_BYTES
           and (r.get("seeders") or 0) >= MIN_SEEDERS]
-    return max(ok, key=lambda r: r.get("seeders") or 0, default=None)
+    return sorted(ok, key=lambda r: r.get("seeders") or 0, reverse=True)
+
+
+def pick_other(releases, title="", author="", others=()):
+    return (rank_other(releases, title, author, others) or [None])[0]
 
 
 def epub_files(path):
@@ -152,8 +163,11 @@ def epub_files(path):
 def french_titles(editions):
     seen = []
     for e in editions:
-        if (e.get("language") or "").lower() in FR_LANGS and e.get("title") and e["title"] not in seen:
-            seen.append(e["title"])
+        if (e.get("language") or "").lower() in FR_LANGS and e.get("title"):
+            # « La Sixième Faction - La nouvelle série Divergente - Version Française » : chercher aussi le titre court
+            for t in (e["title"], re.split(r"\s[-–:]\s|:\s", e["title"])[0].strip()):
+                if len(flat(t)) >= 4 and t not in seen:
+                    seen.append(t)
     return seen
 
 
@@ -331,11 +345,21 @@ class Worker:
     def grab_second(self, bid, request, lang, ck, pk):
         book = get(CHAPTARR, f"/api/v1/book/{bid}", ck)
         if lang == "en":
-            rel = pick_other(get(CHAPTARR, f"/api/v1/release?bookId={bid}&mediaType=ebook", ck, 300))
-            if not rel:
+            author = (book.get("author") or {}).get("authorName") or ""
+            others = [b.get("title") for b in get(CHAPTARR, f"/api/v1/book?authorId={book.get('authorId')}", ck)
+                      if b.get("id") != book.get("id") and flat(b.get("title")) != flat(book.get("title"))]
+            ranked = rank_other(get(CHAPTARR, f"/api/v1/release?bookId={bid}&mediaType=ebook", ck, 300),
+                                book.get("title"), author, others)
+            for rel in ranked:
+                try:  # un indexer peut refuser le téléchargement (panne, limite) : essayer le suivant
+                    post(CHAPTARR, "/api/v1/release", ck, {"guid": rel["guid"], "indexerId": rel["indexerId"]})
+                    break
+                except Exception as e:
+                    self.log("livres 2e langue: prise refusée", rel.get("indexer"), rel.get("title"), repr(e))
+            else:
                 self.log("livres 2e langue: aucun EPUB anglais pour", book.get("title"), "- réessai dans 1 h")
                 return
-            guid, indexer, title = rel["guid"], rel["indexerId"], rel["title"]
+            guid, title = None, rel["title"]
         else:
             rel, body = self.french_release(bid, book, ck, pk)
             if not rel:
@@ -484,6 +508,15 @@ def selftest():
     assert pick_other([r("Red Rising Trilogy EPUB", [{"reason": "Release appears to contain multiple books"}], 220),
                        best, r("Red Rising MOBI", ex, 30, "MOBI"), r("Red Rising French EPUB", ex, 50),
                        r("Red Rising EPUB", ex, 2)]) is best
+    diff = ex + [{"reason": "Release appears to match a different book by this author"}]
+    ms3 = r("Morning Star (Red Rising #3) by Pierce Brown (epub & mobi)", diff, 14)
+    assert pick_other([ms3], "Morning Star", "Pierce Brown", ["Red Rising", "Iron Gold"]) is ms3  # série entre ()
+    assert pick_other([r("Red Rising - Livre 5 - Iron Gold - Pierce Brown EPUB", diff, 30)],
+                      "Red Rising", "Pierce Brown", ["Iron Gold"]) is None                # vraiment un autre tome
+    assert pick_other([ms3], "Golden Son", "Pierce Brown") is None                      # autre titre
+    assert [x["seeders"] for x in rank_other([best, r("Red Rising EPUB", ex, 45)])] == [45, 20]
+    assert french_titles([{"language": "fre", "title": "La Sixième Faction - La nouvelle série Divergente"}]) == \
+        ["La Sixième Faction - La nouvelle série Divergente", "La Sixième Faction"]
     print("livres_fr selftest ok")
     print("livres_fr selftest ok")
 
