@@ -98,6 +98,25 @@ async function livresKindleRecord(manager, media, format, serviceId, hasFile, ex
     return changed;
 }`,
   'fonction livresKindleRecord');
+// …et une fiche en double sans fichier ne vole pas le lien SeerrNG -> ChaptarrNG (la dernière fiche lue gagnait).
+patch(bs,
+  `                else if (bookServiceType === 'ebook' &&
+                    externalServiceId !== undefined &&
+                    existing.externalServiceId !== externalServiceId) {`,
+  `                else if (bookServiceType === 'ebook' &&
+                    externalServiceId !== undefined &&
+                    existing.externalServiceId !== externalServiceId &&
+                    (hasFile || existing.externalServiceId == null)) { // patch livres-kindle`,
+  'lien ChaptarrNG gardé par une fiche sans fichier');
+patch(bs,
+  `                else if (bookServiceType === 'ebook' &&
+                    externalServiceSlug !== undefined &&
+                    existing.externalServiceSlug !== externalServiceSlug) {`,
+  `                else if (bookServiceType === 'ebook' &&
+                    externalServiceSlug !== undefined &&
+                    existing.externalServiceSlug !== externalServiceSlug &&
+                    (hasFile || existing.externalServiceSlug == null)) { // patch livres-kindle`,
+  'slug ChaptarrNG gardé par une fiche sans fichier');
 
 // 5. Langue des livres du profil = Français -> destination « Livres en français » (vue Jellyfin sans choix de destination).
 patch('/app/dist/entity/MediaRequest.js',
