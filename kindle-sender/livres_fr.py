@@ -107,6 +107,48 @@ def pick(releases, fr_title, author="", others=()):
     return max(ok, key=lambda r: (-len(flat(r.get("title"))), r.get("seeders") or 0), default=None)
 
 
+FRENCH = re.compile(r"(?i)\b(french|fran[cç]ais|vf|vff|truefrench|fr)\b")
+SECOND = STATE.replace("livres_fr_state", "livres_2e_langue")  # demande SeerrNG -> téléchargement de l'autre langue
+
+
+def when(iso):
+    return datetime.fromisoformat(iso)
+
+
+def second_language(requests, file_added, fr_sid):
+    """[(demande, langue)] : demandes arrivées après le fichier du livre, dans l'autre langue que ce fichier
+    (langue du fichier = celle de la dernière demande qui l'a précédé)."""
+    lang = lambda r: "fr" if r.get("serverId") == fr_sid else "en"
+    reqs = sorted(requests, key=lambda r: when(r["createdAt"]))
+    before = [r for r in reqs if when(r["createdAt"]) <= when(file_added)]
+    if not before:
+        return []
+    return [(r, lang(r)) for r in reqs if when(r["createdAt"]) > when(file_added) and lang(r) != lang(before[-1])]
+
+
+def pick_other(releases):
+    """Meilleure release de la recherche ChaptarrNG refusée seulement parce que le livre a déjà un fichier.
+    Les autres refus de ChaptarrNG (plusieurs livres, autre tome, format, résumé, audio) restent exclus."""
+    reason = lambda x: x.get("reason", "") if isinstance(x, dict) else str(x)
+    ok = [r for r in releases
+          if all("existing file" in reason(x).lower() for x in r.get("rejections") or [])
+          and ((r.get("quality") or {}).get("quality") or {}).get("name") == "EPUB"
+          and not FRENCH.search(r.get("title") or "")
+          and r.get("protocol") == "torrent" and 0 < (r.get("size") or 0) <= MAX_BYTES
+          and (r.get("seeders") or 0) >= MIN_SEEDERS]
+    return max(ok, key=lambda r: r.get("seeders") or 0, default=None)
+
+
+def epub_files(path):
+    """EPUB d'un téléchargement terminé (fichier ou dossier), le plus gros d'abord."""
+    import os
+    if not path or not os.path.exists(path):
+        return []
+    found = [path] if os.path.isfile(path) else [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs]
+    found = [p for p in found if p.lower().endswith(".epub") and os.path.getsize(p) <= MAX_BYTES]
+    return sorted(found, key=os.path.getsize, reverse=True)
+
+
 def french_titles(editions):
     seen = []
     for e in editions:
@@ -214,6 +256,21 @@ class Worker:
         if get(CHAPTARR, f"/api/v1/bookfile?bookId={bid}", ck):
             return  # déjà un fichier
         book = get(CHAPTARR, f"/api/v1/book/{bid}", ck)
+        rel, body = self.french_release(bid, book, ck, pk)
+        if not rel:
+            return
+        res = post(CHAPTARR, "/api/v1/release/push", ck, body)
+        res = res[0] if isinstance(res, list) else res
+        if res.get("approved"):
+            state = load_state()
+            state[str(bid)] = {"title": rel.get("title"), "at": time.time()}
+            save_state(state)
+            self.log("livres-fr: envoyé à ChaptarrNG", book.get("title"), "<-", rel.get("title"))
+        else:
+            self.log("livres-fr: refusé par ChaptarrNG", book.get("title"), res.get("rejections"))
+
+    def french_release(self, bid, book, ck, pk):
+        """(release Prowlarr, corps de push ChaptarrNG) du meilleur EPUB français du livre, ou (None, None)."""
         author = (book.get("author") or {}).get("authorName") or ""
         titles = french_titles(get(CHAPTARR, f"/api/v1/edition?bookId={bid}", ck)) + extra_titles(book.get("title"))
         if not titles:
@@ -241,17 +298,89 @@ class Worker:
                     "publishDate": datetime.now(timezone.utc).isoformat(), "size": rel.get("size"),
                     "seeders": rel.get("seeders"), "indexer": f"{prow[rel['indexerId']]} (Prowlarr)",
                     "indexerId": chap.get(f"{prow[rel['indexerId']]} (Prowlarr)", 0)}
-            res = post(CHAPTARR, "/api/v1/release/push", ck, body)
-            res = res[0] if isinstance(res, list) else res
-            if res.get("approved"):
-                state = load_state()
-                state[str(bid)] = {"title": rel.get("title"), "at": time.time()}
-                save_state(state)
-                self.log("livres-fr: envoyé à ChaptarrNG", book.get("title"), "<-", rel.get("title"))
-            else:
-                self.log("livres-fr: refusé par ChaptarrNG", book.get("title"), res.get("rejections"))
-            return
+            return rel, body
         self.log("livres-fr: aucun EPUB français pour", book.get("title"), titles, "- réessai dans 1 h")
+        return None, None
+
+    def second_languages(self, ck, pk):
+        """Demandes d'un livre qui a déjà un fichier dans l'autre langue (ChaptarrNG ne garde qu'un fichier
+        par livre) : l'autre version est téléchargée à part, envoyée au demandeur, et n'entre pas dans la bibliothèque."""
+        fr_sid, done, now = self.fr_server_id(), load_state(SECOND), time.time()
+        by_book = {}
+        for r in self.all_requests():
+            m = r.get("media") or {}
+            if r.get("type") == "book" and r.get("status") in (2, 5) and m.get("externalServiceId"):
+                by_book.setdefault(int(m["externalServiceId"]), []).append(r)
+        for bid, reqs in by_book.items():
+            if len({x.get("serverId") == fr_sid for x in reqs}) < 2:
+                continue  # une seule langue demandée
+            files = get(CHAPTARR, f"/api/v1/bookfile?bookId={bid}", ck)
+            if not files:
+                continue
+            for r, lang in second_language(reqs, files[0]["dateAdded"], fr_sid):
+                k = f"r{r['id']}"
+                if str(r["id"]) in done or self.next_try.get(k, 0) > now:
+                    continue
+                self.next_try[k] = now + RETRY
+                try:
+                    self.grab_second(bid, r, lang, ck, pk)
+                except Exception as e:
+                    self.log("livres 2e langue: erreur", bid, repr(e))
+        self.deliver_second(ck)
+
+    def grab_second(self, bid, request, lang, ck, pk):
+        book = get(CHAPTARR, f"/api/v1/book/{bid}", ck)
+        if lang == "en":
+            rel = pick_other(get(CHAPTARR, f"/api/v1/release?bookId={bid}&mediaType=ebook", ck, 300))
+            if not rel:
+                self.log("livres 2e langue: aucun EPUB anglais pour", book.get("title"), "- réessai dans 1 h")
+                return
+            guid, indexer, title = rel["guid"], rel["indexerId"], rel["title"]
+        else:
+            rel, body = self.french_release(bid, book, ck, pk)
+            if not rel:
+                return
+            # le push est refusé (le livre a déjà un fichier) mais ChaptarrNG le garde en cache : on force la prise
+            guid, indexer, title = f"PUSH-{body['downloadUrl']}", body["indexerId"], rel["title"]
+            body["guid"] = guid
+            res = post(CHAPTARR, "/api/v1/release/push", ck, body)
+            if (res[0] if isinstance(res, list) else res).get("approved"):
+                guid = None  # déjà pris
+        if guid:
+            post(CHAPTARR, "/api/v1/release", ck, {"guid": guid, "indexerId": indexer})
+        done = load_state(SECOND)
+        done[str(request["id"])] = {"book": bid, "bookTitle": book.get("title"), "title": title, "lang": lang,
+                                    "at": time.time(), "user": request.get("requestedBy")}
+        save_state(done, SECOND)
+        self.log("livres 2e langue:", book.get("title"), f"({lang})", "<-", title)
+
+    def deliver_second(self, ck):
+        done = load_state(SECOND)
+        waiting = {k: v for k, v in done.items() if not v.get("sent")}
+        if not waiting:
+            return
+        queue = get(CHAPTARR, "/api/v1/queue?pageSize=500", ck).get("records", [])
+        for k, v in waiting.items():
+            files = get(CHAPTARR, f"/api/v1/bookfile?bookId={v['book']}", ck)
+            if any(when(f["dateAdded"]).timestamp() > v["at"] for f in files):
+                v["sent"] = "importé par ChaptarrNG (webhook)"  # il a remplacé le fichier : le webhook a fait l'envoi
+                continue
+            if time.time() - v["at"] > 48 * 3600:
+                v["sent"] = "abandonné"
+                self.log("livres 2e langue: abandon après 48 h", v["bookTitle"], "<-", v["title"])
+                continue
+            item = next((q for q in queue if q.get("status") == "completed" and
+                         (q.get("bookId") == v["book"] or common_prefix(flat(q.get("title")), flat(v["title"])) >= 12)), None)
+            epubs = epub_files(item.get("outputPath")) if item else []
+            if not epubs:
+                continue
+            delete(CHAPTARR, f"/api/v1/queue/{item['id']}?removeFromClient=false&blocklist=false", ck)
+            v["sent"] = True
+            save_state(done, SECOND)
+            if self.on_import:
+                self.on_import({"eventType": "Download", "requestedBy": v["user"],
+                                "book": {"id": v["book"], "title": v["bookTitle"]}, "bookFiles": [{"path": epubs[0]}]})
+        save_state(done, SECOND)
 
     def approve_books(self):
         # shortcut: remplace la permission SeerrNG AUTO_APPROVE_BOOK (2^34) qui casse Jellyfin Enhanced
@@ -271,6 +400,10 @@ class Worker:
             self.import_orphans(ck)
         except Exception as e:
             self.log("livres-fr: erreur import", repr(e))
+        try:
+            self.second_languages(ck, pk)
+        except Exception as e:
+            self.log("livres 2e langue: erreur", repr(e))
         now = time.time()
         for bid in self.pending_books(ck):
             if self.next_try.get(bid, 0) > now:
@@ -334,6 +467,24 @@ def selftest():
             {"id": 3, "type": "movie", "status": 1}]
     Worker(lambda p, m="GET": calls.append((p, m)), lambda: reqs, lambda *a: None).approve_books()
     assert calls == [("/api/v1/request/1/approve", "POST")]                    # seulement les livres en attente
+    # 2e langue : Red Rising demandé en FR (fichier FR importé), puis en anglais
+    fr_req = {"id": 37, "serverId": 1, "createdAt": "2026-11-14T16:44:48.000Z"}
+    en_req = {"id": 53, "serverId": 0, "createdAt": "2026-11-29T14:16:14.000Z"}
+    assert second_language([en_req, fr_req], "2026-11-14T17:01:14Z", 1) == [(en_req, "en")]
+    assert second_language([fr_req], "2026-11-14T17:01:14Z", 1) == []
+    again = {"id": 54, "serverId": 1, "createdAt": "2026-11-29T15:00:00.000Z"}
+    assert second_language([fr_req, again], "2026-11-14T17:01:14Z", 1) == []    # même langue que le fichier
+    en_first = {"id": 60, "serverId": 0, "createdAt": "2026-11-01T10:00:00.000Z"}
+    assert second_language([en_first, again], "2026-11-01T11:00:00Z", 1) == [(again, "fr")]
+    assert second_language([again], "2026-11-01T11:00:00Z", 1) == []           # aucune demande avant le fichier
+    ex = [{"reason": "Existing files meets cutoff: EPUB"}, {"reason": "Existing files on disk is of equal or higher preference: EPUB"}]
+    r = lambda t, rej=(), s=20, q="EPUB": {"title": t, "rejections": list(rej), "seeders": s, "size": 4e6,
+                                           "protocol": "torrent", "quality": {"quality": {"name": q}}}
+    best = r("Red Rising by Pierce Brown (.epub, .azw3, .mobi)", ex, 20)
+    assert pick_other([r("Red Rising Trilogy EPUB", [{"reason": "Release appears to contain multiple books"}], 220),
+                       best, r("Red Rising MOBI", ex, 30, "MOBI"), r("Red Rising French EPUB", ex, 50),
+                       r("Red Rising EPUB", ex, 2)]) is best
+    print("livres_fr selftest ok")
     print("livres_fr selftest ok")
 
 

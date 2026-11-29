@@ -81,6 +81,12 @@ Après avoir modifié `.env`, appliquez les changements avec `docker compose up 
 
   kindle-sender cherche le titre français sur les trackers de `FR_TRACKERS` et pousse le meilleur EPUB vers ChaptarrNG. Le meilleur EPUB fait au plus 50 Mo, a au moins 3 sources et ne contient ni pack ni version anglaise. Sans résultat, il réessaie toutes les heures.
 
+**Les deux langues pour un même livre** : il suffit de redemander le livre dans l'autre langue, avec l'autre destination ou en changeant la langue du profil. ChaptarrNG ne garde qu'un fichier par livre, donc kindle-sender télécharge l'autre version à part et l'envoie uniquement à la personne qui l'a demandée.
+- En anglais, il prend le meilleur EPUB de la recherche de ChaptarrNG.
+- En français, il passe par les trackers FR.
+
+Le fichier de la bibliothèque n'est pas modifié. La copie de l'autre langue reste dans le dossier des téléchargements.
+
 Les titres français absents des métadonnées se mettent dans `config/titres_fr.json`, sous la forme `{"Titre anglais": "Titre français"}`.
 
 ## À savoir

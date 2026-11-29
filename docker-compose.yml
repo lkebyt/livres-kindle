@@ -65,6 +65,7 @@ services:
       - ./data/chaptarr:/data/chaptarr:ro
       - ./data/prowlarr:/data/prowlarr:ro
       - ${LIVRES_DIR:-./data/livres}:/ebooks:ro
+      - ${TELECHARGEMENTS_DIR:-./data/telechargements}:/downloads:ro   # 2e langue d'un livre
 
   # docker compose run --rm setup  (à relancer sans risque après chaque étape manuelle)
   setup:

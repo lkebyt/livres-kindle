@@ -100,7 +100,7 @@ def send(to, path, title):
         s.send_message(msg)
 
 
-SENT, SENT_LOCK = {}, threading.Lock()  # (adresse Kindle, id livre) -> heure d'envoi ; perdu au redémarrage
+SENT, SENT_LOCK = {}, threading.Lock()  # (adresse Kindle, fichier) -> heure d'envoi ; perdu au redémarrage
 
 
 def handle(event):
@@ -118,7 +118,9 @@ def handle(event):
         return
     with open(KINDLE_MAP, encoding="utf-8") as f:
         kmap = json.load(f)
-    users = find_requesters(book["id"], all_requests(), book.get("title"), book_title)
+    # 2e langue (livres_fr) : seulement la personne qui l'a demandée
+    users = [event["requestedBy"]] if event.get("requestedBy") else \
+        find_requesters(book["id"], all_requests(), book.get("title"), book_title)
     if not users:
         log("aucune demande SeerrNG pour le livre", book["id"], book.get("title"))
     for u in users:
@@ -130,10 +132,10 @@ def handle(event):
             log("envoi Kindle désactivé (kindle_off) :", book.get("title"), "->", u.get("displayName"), files[0])
             continue
         with SENT_LOCK:  # le webhook et la reprise de livres_fr peuvent signaler le même import
-            if time.time() - SENT.get((to, book["id"]), 0) < 24 * 3600:
+            if time.time() - SENT.get((to, files[0]), 0) < 24 * 3600:  # par fichier : les 2 langues d'un livre passent
                 log("déjà envoyé dans les 24 h :", book.get("title"), "->", u.get("displayName"))
                 continue
-            SENT[(to, book["id"])] = time.time()
+            SENT[(to, files[0])] = time.time()
         send(to, files[0], book.get("title", "Livre"))
         log("envoyé", book.get("title"), "->", u.get("displayName"))
 
